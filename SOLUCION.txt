@@ -1,0 +1,180 @@
+ROBOT OPERATIONS MONITOR - SOLUCIÓN DEL FINAL PRÁCTICO (DAI)
+==============================================================
+
+Resumen
+-------
+Se resolvieron los 4 puntos de CONSIGNA.md sin cambiar versiones de Gradle/AGP/Kotlin/SDK
+ni agregar dependencias directas nuevas. El mecanismo del mock (paquete mock/, assets/
+mock_config.json, escenarios/ y cambiar-mock.ps1) NO fue modificado.
+
+Estructura final del código (app/src/main/java/ar/edu/dai/robotmonitor/)
+-----------------------------------------------------------------------
+  RobotApp.kt                 Application: contenedor de dependencias manual (crea Repository).
+  MainActivity.kt             Solo obtiene el ViewModel (by viewModels) y dibuja la pantalla.
+  domain/Robot.kt             Modelos de dominio (Robot, FleetSnapshot, OperationOutcome, ...).
+  domain/RobotRules.kt        Reglas puras: condición crítica y validación de solicitudes.
+  data/RobotRepository.kt     Repository: única puerta de acceso a Retrofit y Room.
+  local/RobotDatabase.kt      Room: Entity + DAO con reemplazo atómico + tabla de metadatos.
+  ui/RobotUiState.kt          Estado inmutable de la pantalla (sealed classes).
+  ui/RobotViewModel.kt        ViewModel: StateFlow, acciones, validación, filtro.
+  ui/RobotScreen.kt           Composables sin lógica de negocio (estado + lambdas).
+  remote/, mock/              Sin cambios.
+
+Archivos modificados: MainActivity.kt, local/RobotDatabase.kt, AndroidManifest.xml
+(se registró android:name=".RobotApp"). El resto son archivos nuevos.
+
+
+1. REFACTORIZACIÓN ARQUITECTÓNICA (MVVM + Repository)
+-----------------------------------------------------
+Problema original: MainActivity/RobotScreen tenía el estado en remember{}, llamaba
+directamente a Retrofit y hacía la lógica dentro de Compose.
+
+Qué se hizo:
+- Capas: UI (Compose) -> RobotViewModel -> RobotRepository -> (Room | Retrofit/mock).
+- La UI no conoce Retrofit, Room ni el mock. RobotScreen recibe un RobotUiState
+  inmutable y comunica acciones con lambdas (onRefresh, onRequestOperation, etc.).
+- El ViewModel expone uiState: StateFlow<RobotUiState> construido con combine()
+  y stateIn(viewModelScope, WhileSubscribed(5000), ...).
+- La Activity lo recolecta con collectAsStateWithLifecycle() (lifecycle-runtime-compose),
+  que deja de recolectar cuando la app pasa a segundo plano.
+- Carga inicial controlada: se hace UNA vez en el init del ViewModel. No hay
+  LaunchedEffect que consulte, así que una recomposición o una rotación no vuelven a
+  consultar (el ViewModel sobrevive a la rotación). Tras la muerte del proceso se
+  crea un ViewModel nuevo, que consulta una sola vez.
+- La consulta manual (botón "Actualizar") llama a viewModel.actualizar(), que ignora
+  el pedido si ya hay una consulta en curso.
+- La consulta auxiliar de operador se movió al Repository (consultarOperador()), que
+  sigue leyendo operatorSource desde mock_config.json (PUBLIC = HTTPS público, MOCK =
+  respuesta local). El ViewModel maneja su estado (Idle/Loading/Loaded/Error) y muestra
+  el origen. No se persiste y no hay fallback automático que oculte errores.
+- Inyección: RobotApp crea el Repository (Room + ApiClient + MockSettings) y
+  RobotViewModel.Factory (viewModelFactory + createSavedStateHandle) lo pasa al ViewModel.
+
+
+2. PERSISTENCIA LOCAL (ROOM) Y MANEJO DE FALLOS
+-----------------------------------------------
+- Room es la fuente de verdad observable: el Repository expone observarFlota(): Flow
+  que combina la tabla "robots" con una nueva tabla "sync_info". La red solo escribe
+  en Room; la UI siempre lee desde Room.
+- Reemplazo atómico: RobotDao pasó de interface a abstract class para tener
+  reemplazarFlota() anotado con @Transaction: DELETE + INSERT + guardar metadatos en
+  una sola transacción. Si algo falla (p. ej. IDs duplicados con ABORT) hay rollback
+  y queda la flota anterior intacta.
+- Cada GET exitoso es una representación COMPLETA, así que una lista vacía válida
+  (escenario EMPTY) reemplaza la flota por una vacía.
+- Antes de escribir se valida la respuesta completa (id no vacío, campos no nulos,
+  batería 0..100, updatedAt > 0, IDs únicos). Si es inválida se trata como error y
+  NO se toca la base.
+- Un error de comunicación (HTTP_ERROR 503, TIMEOUT, config inválida, JSON inválido)
+  NO borra nada: el Repository devuelve RefreshResult.Failure y la base queda igual.
+  (El código original hacía robots = emptyList() ante un error: corregido.)
+- Nueva entidad SyncInfoEntity (fila única con lastSuccessAt y robotCount). Sirve para
+  distinguir "nunca hubo una consulta exitosa" de "flota vacía confirmada", también
+  después de cerrar y reabrir la app. Se subió la versión de la DB a 2 con
+  fallbackToDestructiveMigration() (la versión 1 nunca se usó en la app base).
+- Estados que se distinguen en la UI (FleetStatus):
+    * InitialLoading        -> no hay datos almacenados y la consulta está en curso.
+    * Content               -> hay robots y la última consulta no falló.
+    * EmptyConfirmed        -> la última consulta exitosa devolvió lista vacía.
+    * ErrorWithoutData      -> falló la consulta y no hay nada almacenado.
+    * ErrorWithStoredData   -> falló la consulta; se muestra la última flota válida.
+  También se muestra la hora de la última consulta exitosa.
+- Muerte del proceso / reapertura: los datos están en SQLite (robots.db). Al reabrir
+  se muestran enseguida; si la nueva consulta falla, el estado queda en
+  "Error: se muestran datos almacenados".
+
+
+3. FILTRO REACTIVO
+------------------
+- Un Switch "Solo robots críticos" alterna entre todos y los críticos.
+- Crítico = estado ERROR **o** batería estrictamente < 20% (RobotRules.isCritical).
+  Por eso un robot con 20% exacto NO es crítico (escenario THRESHOLD).
+- El filtrado está dentro del combine() del ViewModel, así que se recalcula solo
+  cuando cambia el filtro y cuando Room emite una flota nueva.
+- El filtro se guarda en SavedStateHandle (getStateFlow): se conserva ante rotación
+  (y también ante muerte del proceso restaurada por el sistema).
+- Se conservó la búsqueda por nombre o ID (también en SavedStateHandle). Se combina
+  con el filtro; para probar el filtro se deja vacía.
+- Cada tarjeta muestra estado, batería (texto + barra), marca CRÍTICO y antigüedad.
+- Se muestra "Mostrando X de Y robots (Z críticos)".
+
+
+4. VALIDACIÓN DE SOLICITUDES Y FEEDBACK
+---------------------------------------
+- RobotRules.blockReasons(robot, now, enCurso) devuelve la lista de motivos que impiden
+  solicitar. Se puede solicitar solo si la lista está vacía, es decir, si se cumplen a
+  la vez:
+    * estado == IDLE
+    * batería >= 20
+    * antigüedad (now - updatedAt) <= 30 segundos
+    * sin solicitud en curso para ese robot
+- La validación se aplica en dos lugares:
+    a) En la UI: el botón se deshabilita y se muestra el motivo ("No se puede
+       solicitar: ..."). Hay un ticker de 1 segundo en el ViewModel, así que la
+       antigüedad se recalcula aunque no lleguen datos nuevos. Un robot que estaba OK
+       queda bloqueado solo al pasar 30 s sin actualizar.
+    b) Al PROCESAR la acción: RobotViewModel.solicitarOperacion() vuelve a validar
+       con el último dato de Room y el reloj actual antes de enviar el POST. Si no
+       corresponde, no envía nada y muestra un aviso con el motivo.
+- Sin duplicados: el chequeo "en curso" y el marcado InProgress se hacen
+  sincrónicamente en el hilo principal antes de lanzar la corrutina, así que un
+  doble toque no puede enviar dos POST.
+- Estados del resultado por robot (OperationState):
+    * InProgress  -> "Solicitud en curso".
+    * Accepted    -> "Aceptada por el gateway ... La aceptación no confirma la
+                     ejecución física". No se cambia el estado del robot.
+    * Rejected    -> rechazo explícito (HTTP 200 con accepted = false).
+    * Unknown     -> timeout / error de red / HTTP no exitoso / cuerpo ilegible:
+                     resultado desconocido. Se avisa que hay que verificar antes de
+                     volver a solicitar. (El código original mostraba "Operación
+                     completada" al aceptar y "rechazada" ante un timeout: corregido.)
+- Sin reenvíos automáticos: no existe ningún código que reintente. La rotación no
+  vuelve a llamar (el ViewModel sobrevive y no hay efectos en la composición); al
+  recuperar la comunicación tampoco se reenvía nada.
+- Los resultados viven en un MutableStateFlow del ViewModel y las solicitudes corren
+  en viewModelScope: siguen disponibles al volver de segundo plano mientras el
+  ViewModel esté vivo. Por consigna NO se persisten ante la muerte del proceso.
+
+
+CÓMO PROBAR CON LOS ESCENARIOS
+------------------------------
+Copiar el contenido de escenarios/*.json a app/src/main/assets/mock_config.json y
+volver a ejecutar, o sin recompilar (build Debug):
+    .\cambiar-mock.ps1 -Archivo escenarios\http_error.json
+y pulsar "Actualizar".
+
+  normal.json            R01 se puede operar; R02 (15%) y R03 (ERROR) son críticos y
+                         están bloqueados con su motivo.
+  threshold.json         R02 al 20%: no es crítico y se puede operar.
+  low_battery.json       R01 al 10%: crítico y bloqueado.
+  working.json           R01 WORKING: bloqueado por estado.
+  recovered.json         R03 vuelve a IDLE (pero R01 queda al 10%).
+  stale.json             Telemetría de 60 s: todos bloqueados por antigüedad.
+  empty.json             "Flota vacía confirmada" (borra la flota anterior).
+  http_error.json        Con datos previos: "Error: se muestran datos almacenados".
+  timeout.json           Igual que el anterior, por timeout.
+                         Con la app recién instalada (sin datos): "Error sin datos".
+  operation_rejected     Solicitar en R01 -> "Rechazada explícitamente".
+  operation_timeout      Solicitar en R01 -> "Resultado desconocido", sin reenvío.
+  operator_mock.json     "Consultar operador" -> "Mock local: Operador de laboratorio".
+  custom.json            Flota definida en el JSON (permite probar cualquier caso).
+
+Prueba de persistencia: con normal.json actualizar, pasar a http_error.json, cerrar
+la app (o matarla con "adb shell am kill ar.edu.dai.robotmonitor" estando en segundo
+plano) y reabrirla: se ven los 3 robots y el error de la nueva consulta.
+Prueba de rotación: activar el filtro crítico, enviar una solicitud con
+operation_timeout y rotar durante la espera: el filtro se mantiene, la solicitud
+sigue "en curso" y no se envía un segundo POST (ver Logcat, tag RobotMock).
+
+
+LIMITACIONES / NOTAS
+--------------------
+- Este código se escribió sin poder compilarlo en el entorno donde se preparó (no
+  había Android SDK). Sincronizar Gradle y compilar en Android Studio (JDK 17, SDK 34)
+  antes de la entrega.
+- No se agregaron tests unitarios para no sumar dependencias (junit). Las reglas
+  están en RobotRules (Kotlin puro), así que se pueden testear fácilmente si hace falta.
+- Si el JSON de una operación no trae el campo "accepted", Gson lo deja en false y se
+  interpretaría como rechazo; el mock siempre lo envía.
+- Las solicitudes operativas no se persisten ante muerte del proceso (la consigna no
+  lo exige).
